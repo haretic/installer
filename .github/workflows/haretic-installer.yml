@@ -66,6 +66,54 @@ jobs:
         if: matrix.target == 'macos'
         run: brew install libusb
       - run: pip install -r packaging/requirements.txt
+      - uses: microsoft/setup-msbuild@v2
+        if: matrix.target == 'windows'
+      # libwdi's command-line installer (the library behind Zadig), which gives the r1's USB
+      # functions the WinUSB driver. Built as libwdi's own CI builds it, from a pinned commit
+      # (v1.5.1) and inputs pinned by checksum: the driver files it embeds come from Microsoft's
+      # WDK 8 redistributables and, for the two drivers the installer does not use, libusb-win32
+      # and libusbK. Not compressed.
+      - name: WinUSB driver tool
+        if: matrix.target == 'windows'
+        shell: cmd
+        env:
+          LIBWDI_REV: 9b23b82a2dd1cbffc16d46c212f92c6bf8c0c602
+        run: |
+          git init build\libwdi || exit /b 1
+          cd build\libwdi
+          git fetch --depth 1 https://github.com/pbatard/libwdi.git %LIBWDI_REV% || exit /b 1
+          git checkout -q FETCH_HEAD || exit /b 1
+          curl -fsSL "https://go.microsoft.com/fwlink/p/?LinkID=253170" -o wdk-redist.msi || exit /b 1
+          curl -fsSL https://github.com/mcuee/libusb-win32/releases/download/release_1.4.0.0/libusb-win32-bin-1.4.0.0.zip -o libusb0-redist.zip || exit /b 1
+          curl -fsSL https://github.com/mcuee/libusbk/releases/download/V3.1.0.0/libusbK-3.1.0.0-bin.7z -o libusbk-redist.7z || exit /b 1
+          python ..\..\packaging\scripts\sha256-check.py wdk-redist.msi 29314207814ce9d5d73695f7e9239539cf37c79e750b9d5ea5a5ef5487a583d6 libusb0-redist.zip 9950b7a226e3ea387365c046d13b68bd0b0b18c015c034363601ff601c5b5585 libusbk-redist.7z 38605d8d5a86f408a4b7bec60f6d4a096050eee72f89a63a8d5be125252d3fe7 || exit /b 1
+          msiexec /a wdk-redist.msi /qn TARGETDIR=%CD%\wdk || exit /b 1
+          7z x libusb0-redist.zip || exit /b 1
+          7z x libusbk-redist.7z || exit /b 1
+          del *.zip
+          del *.7z
+          move libusb-win32* libusb0
+          move libusbK* libusbk
+          for %%P in (Win32 x64) do (
+            msbuild libwdi.sln /m /p:Configuration=Release,Platform=%%P,BuildMacros="WDK_DIR=\"../wdk/Windows Kits/8.0\";LIBUSB0_DIR=\"../libusb0\";LIBUSBK_DIR=\"../libusbk/bin\"" || exit /b 1
+          )
+          copy /y x64\Release\examples\wdi-simple.exe ..\wdi-simple.exe || exit /b 1
+          copy /y COPYING ..\libwdi-COPYING.txt || exit /b 1
+          copy /y COPYING-LGPL ..\libwdi-COPYING-LGPL.txt || exit /b 1
+      # The runner is an administrator: add the packages for real and check that the installer
+      # then finds every r1 function covered
+      - name: WinUSB driver test
+        if: matrix.target == 'windows'
+        shell: bash
+        run: |
+          python -c "
+          import os, tempfile
+          from haretic_installer import drivers
+          assert drivers.needed() == 'winusb', drivers.needed()
+          print(drivers.install_winusb(os.path.join(tempfile.gettempdir(), 'haretic-winusb')))
+          assert drivers.needed() is None
+          for pid in drivers.r1.USB_IDS:
+              assert drivers.inf_name(pid) in drivers.store_listing().lower(), pid"
       - name: Build
         shell: bash
         run: |

@@ -118,7 +118,7 @@ shot('check-variant')
 w.session.info.installed = None
 w.show_restore()
 shot('restore')
-w.show_setup('usbdk')
+w.show_setup('winusb')
 shot('setup-windows')
 w.show_setup('udev')
 shot('setup-linux')

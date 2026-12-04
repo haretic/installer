@@ -711,13 +711,15 @@ class Window(QWidget):
         p = self.p_setup
         self.need = need
         ids = ', '.join(f'{r1.VENDOR:04X}:{pid:04X} ({name})' for pid, name in r1.USB_IDS.items())
-        if need == 'usbdk':
+        if need == 'winusb':
             p.lead.setText(
-                'Before the first install, this computer needs <b>UsbDk</b>, a free, signed USB driver '
-                'from the daynix project (Red Hat), to talk to the r1. The installer downloads UsbDk '
-                '1.0.22 from its official release and checks it; Windows then asks you to allow the '
-                'install. This is needed only once.')
-            p.ids.setText('UsbDk covers the r1 in each of its USB modes: ' + ids + '.')
+                'Before the first install, Windows needs its own <b>WinUSB</b> driver set for the r1, '
+                'so the installer can talk to it. The installer does this with libwdi, the free '
+                'tool behind Zadig, which it carries; nothing is downloaded. Windows asks you once '
+                'to allow it. This is needed only once.')
+            p.ids.setText('The driver covers the r1 in each of its USB modes: ' + ids + '. Other '
+                          'devices are not touched. Tools that expect a MediaTek serial port will not '
+                          'see the r1 until its driver is changed back in Device Manager.')
             p.go.setText('Install the USB driver')
         else:
             p.lead.setText(
@@ -735,24 +737,20 @@ class Window(QWidget):
         p.go.setEnabled(False)
         p.skip.setEnabled(False)
         p.progress.show()
-        p.progress.reset('Downloading UsbDk')
-        if self.need != 'usbdk':
-            p.progress.busy('Waiting for your password')
+        p.progress.busy('Installing the USB driver - confirm the Windows prompt' if self.need == 'winusb'
+                        else 'Waiting for your password')
 
         def work(job):
-            if self.need == 'usbdk':
-                msi = drivers.download_usbdk(paths.downloads(), job.progress)
-                job.status('Installing UsbDk - confirm the Windows prompt')
-                return drivers.install_usbdk(msi)
+            if self.need == 'winusb':
+                return drivers.install_winusb(paths.sub('drivers'))
             drivers.install_udev()
-            return False
+            return ''
 
-        def ok(restart):
+        def ok(said):
             p.go.setEnabled(True)
             p.skip.setEnabled(True)
-            if restart:
-                QMessageBox.information(self, paths.NAME, 'The USB driver is installed. Windows asks '
-                                        'for a restart; restart, then open the installer again.')
+            for line in said.splitlines():
+                self.log(line)
             self.log('USB access set up')
             self.show_welcome()
 
@@ -761,10 +759,10 @@ class Window(QWidget):
             p.skip.setEnabled(True)
             if type(e) is RuntimeError:  # the driver steps' own words
                 e = flow.StepError(str(e), safe=None, hint='Press Try again and allow the ' + (
-                    'Windows prompt.' if self.need == 'usbdk' else 'password prompt.'))
+                    'Windows prompt.' if self.need == 'winusb' else 'password prompt.'))
             self.failed(e, p, 'USB access was not set up')
         self.resume = self.setup_usb
-        self.run(work, ok, p.progress, status=lambda _: self.need == 'usbdk' and p.progress.busy(), error=bad)
+        self.run(work, ok, p.progress, error=bad)
 
     # 1. welcome
     def page_welcome(self):

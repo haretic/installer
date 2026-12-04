@@ -162,7 +162,9 @@ class UsbClass(DeviceClass):
                 self.backend = usb.backend.libusb1.get_backend(find_library=lambda x: "libusb-1.0.dll")
             else:
                 self.backend = usb.backend.libusb1.get_backend(find_library=lambda x: "libusb32-1.0.dll")
-        if self.backend is not None:
+        # MTK_USB_BACKEND=winusb: libusb's own Windows backend, for devices bound to WinUSB,
+        # instead of UsbDk
+        if self.backend is not None and os.environ.get("MTK_USB_BACKEND", "").lower() != "winusb":
             try:
                 self.backend.lib.libusb_set_option.argtypes = [c_void_p, c_int]
                 self.backend.lib.libusb_set_option(self.backend.ctx, 1)

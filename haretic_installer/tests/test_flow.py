@@ -540,5 +540,42 @@ class WindowedBuild(unittest.TestCase):
                 logging.getLogger().removeHandler(device._handler)
 
 
+class WindowsDriver(unittest.TestCase):
+    """The WinUSB set-up's decisions, over what Windows would report."""
+
+    def test_ready(self):
+        from haretic_installer import drivers
+        none = {pid: {} for pid in r1.USB_IDS}
+        store = '\n'.join(f'Original Name:      {drivers.inf_name(pid)}' for pid in r1.USB_IDS)
+        self.assertFalse(drivers.winusb_ready(none, ''))  # a new computer
+        self.assertTrue(drivers.winusb_ready(none, store))  # packages added, no r1 seen yet
+        self.assertTrue(drivers.winusb_ready(none, store.upper()))
+        self.assertFalse(drivers.winusb_ready(none, store.replace(drivers.inf_name(0x2001), 'oem7.inf')))
+        # set up by hand with Zadig: every function seen with WinUSB, no package of ours
+        self.assertTrue(drivers.winusb_ready({pid: {'5&1': 'WINUSB'} for pid in r1.USB_IDS}, ''))
+        # Windows put its serial driver on the preloader before the packages came
+        serial = dict(none)
+        serial[0x2000] = {'5&1': 'usbser', '5&2': 'WinUSB'}
+        self.assertFalse(drivers.winusb_ready(serial, store))
+        self.assertEqual(drivers.stale(serial), [(0x2000, '5&1')])
+        self.assertFalse(drivers.winusb_ready({**none, 0x0003: {'6&2': ''}}, store))  # no driver at all
+
+    def test_script(self):
+        from haretic_installer import drivers
+        script = drivers.winusb_script(r'C:\Program Files\haretic installer\wdi-simple.exe', r'D:\data\drivers',
+                                       {0x0003: {}, 0x2000: {'5&1': 'usbser', '5&2': 'WinUSB'}, 0x2001: {}})
+        lines = script.split('\r\n')
+        self.assertEqual(lines[1], r'pnputil /remove-device "USB\VID_0E8D&PID_2000\5&1"')
+        self.assertEqual(sum('/remove-device' in line for line in lines), 1)
+        installs = [line for line in lines if 'wdi-simple.exe" ' in line]
+        self.assertEqual(len(installs), len(r1.USB_IDS))
+        for pid, line in zip(r1.USB_IDS, installs):
+            self.assertTrue(line.startswith(r'"C:\Program Files\haretic installer\wdi-simple.exe" --vid 0x0E8D '), line)
+            self.assertIn(f'--pid 0x{pid:04X} --type 0 ', line)
+            self.assertIn(f'--inf {drivers.inf_name(pid)} --dest "D:\\data\\drivers\\{pid:04x}"', line)
+            # a failed install stops the script with libwdi's own (negative) code
+            self.assertEqual(lines[lines.index(line) + 1], 'if not %errorlevel%==0 exit /b %errorlevel%')
+
+
 if __name__ == '__main__':
     unittest.main()

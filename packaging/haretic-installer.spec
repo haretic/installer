@@ -32,6 +32,11 @@ datas = [(R('mtkclient/Loader/MTK_DA_V5.bin'), 'mtkclient/Loader'),
          (R('LICENSE'), '.')]
 if sys.platform == 'win32':
     datas.append((R('mtkclient/Windows'), 'mtkclient/Windows'))
+    # libwdi's installer for the r1's WinUSB driver, built by the workflow's "WinUSB driver tool"
+    if not os.path.exists(R('build', 'wdi-simple.exe')):
+        raise SystemExit('build/wdi-simple.exe is missing (see the WinUSB driver tool step of the workflow)')
+    binaries.append((R('build', 'wdi-simple.exe'), '.'))
+    datas += [(R('build', 'libwdi-COPYING.txt'), '.'), (R('build', 'libwdi-COPYING-LGPL.txt'), '.')]
 hidden = collect_submodules('mtkclient.Library') + collect_submodules('mtkclient.config') + \
     collect_submodules('haretic_installer')
 

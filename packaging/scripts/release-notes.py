@@ -27,6 +27,6 @@ for system, arch, label in [('windows', 'x64', 'Windows x64'), ('linux', 'x64', 
 print('| Platform | Download |\n| --- | --- |\n' + '\n'.join(rows))
 print(f'\n[SHA256 checksums]({base}SHA256SUMS)')
 print('\nThe portable Windows EXE and the AppImage keep their downloads, backups and logs in a '
-      '`haretic-installer-data` folder next to themselves. On first start, Windows installs the '
-      'UsbDk USB driver (asking for permission) and Linux asks for your password once to allow '
+      '`haretic-installer-data` folder next to themselves. On first start, Windows sets its WinUSB '
+      'driver for the r1 (asking for permission) and Linux asks for your password once to allow '
       'USB access to the r1. macOS needs nothing.')

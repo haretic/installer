@@ -1,23 +1,27 @@
 """What a computer needs before it can talk to the r1 over USB.
 
-Windows: mtkclient reaches the r1 through libusb's UsbDk backend, so UsbDk must be installed. It
-is a filter driver, so it takes every r1 USB function (boot ROM 0E8D:0003, preloader 0E8D:2000,
-download agent 0E8D:2001) without replacing the COM port driver Windows binds to the preloader.
+Windows: mtkclient reaches the r1 through libusb, which needs the WinUSB driver on every r1 USB
+function (boot ROM 0E8D:0003, preloader 0E8D:2000, download agent 0E8D:2001). Windows puts its
+serial port driver on the preloader and nothing on the other two, so the installer adds a WinUSB
+driver package for each with libwdi (the library behind Zadig), whose command-line tool is
+built into the Windows packages. UsbDk, used before, fails the preloader handshake on current
+Windows 11.
 Linux: a udev rule gives the logged-in user those three functions and keeps ModemManager off the
 preloader's serial port. macOS needs nothing."""
 import glob
-import hashlib
+import ntpath
 import os
 import subprocess
 import sys
 import time
-import urllib.request
 
-from . import r1
+from . import paths, r1
 
-USBDK = {'url': 'https://github.com/daynix/UsbDk/releases/download/v1.00-22/UsbDk_1.0.22_x64.msi',
-         'name': 'UsbDk_1.0.22_x64.msi', 'size': 6348800,
-         'sha256': '91f6f695e1e13c656024e6d3b55620bf08d8835ef05ee0496935ba6bb62466a5'}
+# mtkclient asks libusb for its UsbDk backend unless told otherwise; set before it is imported
+BACKEND_ENV = 'MTK_USB_BACKEND'
+if sys.platform == 'win32':
+    os.environ.setdefault(BACKEND_ENV, 'winusb')
+WDI = 'wdi-simple.exe'
 RULE_NAME = '51-haretic-r1.rules'
 # /run/host: the host's own folders, seen from a Flatpak sandbox
 RULE_DIRS = ('/etc/udev/rules.d', '/usr/lib/udev/rules.d', '/lib/udev/rules.d',
@@ -42,9 +46,11 @@ def other_rule(path):
 
 
 def needed():
-    """None if USB is ready, else 'usbdk' or 'udev'."""
+    """None if USB is ready, else 'winusb' or 'udev'."""
     if sys.platform == 'win32':
-        return None if usbdk_installed() else 'usbdk'
+        if os.environ.get(BACKEND_ENV, '').lower() == 'usbdk':  # the user's own UsbDk set-up
+            return None
+        return None if winusb_ready(bound_services(), store_listing()) else 'winusb'
     if sys.platform.startswith('linux'):
         if os.geteuid() == 0 or any(os.path.exists(os.path.join(d, RULE_NAME)) for d in RULE_DIRS) \
                 or any(other_rule(p) for d in RULE_DIRS for p in glob.glob(os.path.join(d, '*.rules'))):
@@ -53,43 +59,100 @@ def needed():
     return None
 
 
-def usbdk_installed():
+def inf_name(pid):
+    return f'haretic_r1_{pid:04x}.inf'
+
+
+def hardware_id(pid):
+    return f'VID_{r1.VENDOR:04X}&PID_{pid:04X}'
+
+
+def bound_services():
+    """{pid: {device instance: driver service}} of every r1 function Windows has seen."""
     import winreg
+    seen = {}
+    for pid in r1.USB_IDS:
+        nodes = seen[pid] = {}
+        try:
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                 r'SYSTEM\CurrentControlSet\Enum\USB' + '\\' + hardware_id(pid))
+        except OSError:
+            continue
+        with key:
+            i = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(key, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(key, name) as node:
+                        nodes[name] = str(winreg.QueryValueEx(node, 'Service')[0])
+                except OSError:
+                    nodes[name] = ''
+    return seen
+
+
+def store_listing():
+    """Windows' list of added driver packages; the labels follow its language, the names don't."""
     try:
-        winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Services\UsbDk'))
-        return True
-    except OSError:
-        return False
+        return subprocess.run(['pnputil', '/enum-drivers'], capture_output=True, text=True, errors='replace',
+                              timeout=60, creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
+    except (OSError, subprocess.SubprocessError):
+        return ''
 
 
-def download_usbdk(folder, progress=None):
-    """The UsbDk installer, checked against its pinned SHA-256."""
-    os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, USBDK['name'])
-    if os.path.exists(path) and _sha(path) == USBDK['sha256']:
-        return path
-    req = urllib.request.Request(USBDK['url'], headers={'User-Agent': 'haretic-installer'})
-    h = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=60) as r, open(path + '.part', 'wb') as out:
-        done = 0
-        while chunk := r.read(1 << 16):
-            out.write(chunk)
-            h.update(chunk)
-            done += len(chunk)
-            if progress:
-                progress(done, USBDK['size'])
-    if h.hexdigest() != USBDK['sha256']:
-        os.remove(path + '.part')
-        raise RuntimeError('The downloaded USB driver is not the one expected (checksum differs). '
-                           'Try again.')
-    os.replace(path + '.part', path)
+def stale(services):
+    """The device instances Windows keeps with another driver than WinUSB, as (pid, instance)."""
+    return [(pid, inst) for pid, nodes in services.items() for inst, service in nodes.items()
+            if service.lower() != 'winusb']
+
+
+def winusb_ready(services, listing):
+    """Whether every r1 function will come up with WinUSB: no instance remembered with another
+    driver, and each either seen with WinUSB or covered by the installer's driver package."""
+    listing = listing.lower()
+    return not stale(services) and all(
+        services.get(pid) or inf_name(pid) in listing for pid in r1.USB_IDS)
+
+
+def winusb_script(tool, folder, services):
+    """The batch file run as administrator: forget the instances bound to another driver, so
+    Windows chooses again when the r1 is next plugged in, then add a WinUSB package per function
+    (libwdi installs on a plugged r1 directly and otherwise into the driver store)."""
+    lines = ['@echo off']
+    for pid, inst in stale(services):
+        lines.append(f'pnputil /remove-device "USB\\{hardware_id(pid)}\\{inst}"')
+    for pid, name in r1.USB_IDS.items():
+        dest = ntpath.join(folder, f'{pid:04x}')
+        lines += [f'"{tool}" --vid 0x{r1.VENDOR:04X} --pid 0x{pid:04X} --type 0 --name "rabbit r1 {name}" '
+                  f'--manufacturer "rabbit" --inf {inf_name(pid)} --dest "{dest}" --timeout 120000',
+                  'if not %errorlevel%==0 exit /b %errorlevel%']  # libwdi's errors are negative
+    return '\r\n'.join(lines + ['exit /b 0', ''])
+
+
+def wdi_tool():
+    """libwdi's installer, bundled with the Windows packages."""
+    path = next((p for p in (paths.resource(WDI), paths.resource('build', WDI)) if os.path.exists(p)), None)
+    if not path:
+        raise RuntimeError('This copy of the installer has no USB driver tool. Use the Windows setup or '
+                           'portable download, or give the r1 the WinUSB driver with Zadig '
+                           '(zadig.akeo.ie) for ' +
+                           ', '.join(f'{r1.VENDOR:04X}:{pid:04X}' for pid in r1.USB_IDS) + '.')
     return path
 
 
-def install_usbdk(msi):
-    """Run the UsbDk installer as administrator (Windows asks for permission) and wait."""
+def install_winusb(folder):
+    """Add the WinUSB driver packages as administrator (Windows asks for permission once) and wait."""
     import ctypes
     from ctypes import wintypes
+
+    tool = wdi_tool()
+    os.makedirs(folder, exist_ok=True)
+    script, log = os.path.join(folder, 'winusb.cmd'), os.path.join(folder, 'winusb.log')
+    with open(script, 'w', newline='') as f:
+        f.write(winusb_script(tool, folder, bound_services()))
 
     class Info(ctypes.Structure):
         _fields_ = [('cbSize', wintypes.DWORD), ('fMask', ctypes.c_ulong), ('hwnd', wintypes.HWND),
@@ -102,18 +165,25 @@ def install_usbdk(msi):
     info.cbSize = ctypes.sizeof(info)
     info.fMask = 0x40  # SEE_MASK_NOCLOSEPROCESS
     info.lpVerb = 'runas'
-    info.lpFile = 'msiexec.exe'
-    info.lpParameters = f'/i "{msi}" /qb /norestart'
-    info.nShow = 1
+    info.lpFile = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'cmd.exe')
+    info.lpParameters = f'/d /c ""{script}" > "{log}" 2>&1"'
+    info.nShow = 0  # no console window
     if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(info)):
         raise RuntimeError('Windows did not start the driver installer (permission refused?).')
-    ctypes.windll.kernel32.WaitForSingleObject(info.hProcess, 600000)
+    ctypes.windll.kernel32.WaitForSingleObject(info.hProcess, 900000)
     code = wintypes.DWORD()
     ctypes.windll.kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
     ctypes.windll.kernel32.CloseHandle(info.hProcess)
-    if code.value not in (0, 3010) or not usbdk_installed():
-        raise RuntimeError(f'The driver installer did not finish (code {code.value}).')
-    return code.value == 3010  # Windows wants a restart
+    try:
+        with open(log, errors='replace') as f:
+            said = f.read().strip()
+    except OSError:
+        said = ''
+    if code.value or not winusb_ready(bound_services(), store_listing()):
+        last = said.splitlines()[-1].strip() if said else ''
+        raise RuntimeError(f'The USB driver was not installed (code {code.value})' +
+                           (f': {last}' if last else '.'))
+    return said
 
 
 def install_udev():
@@ -129,11 +199,3 @@ def install_udev():
         raise RuntimeError('USB access was not set up' + (f': {r.stderr.strip()}' if r.stderr.strip() else
                                                           ' (the password prompt was closed).'))
     time.sleep(1)
-
-
-def _sha(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
